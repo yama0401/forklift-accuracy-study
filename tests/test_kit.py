@@ -95,7 +95,7 @@ def test_split_keeps_warehouses_apart_and_labels_are_saved(home):
     }
     assert files == {"train": {"loco1", "loco3", "loco5"}, "val": {"loco2"}, "test": {"loco4"}}
     extra = {im["file_name"].split("_")[0] for im in c.read_json(c.DATASET_EXTRA / "train" / data.COCO_JSON)["images"]}
-    assert extra == {"loco1", "loco3", "loco5", "extra0", "extra1", "extra2"}
+    assert extra == {"loco1", "loco3", "loco5", "extra0"}
 
     server = label.make_server(["test"], 0)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -116,3 +116,49 @@ def test_split_keeps_warehouses_apart_and_labels_are_saved(home):
         with pytest.raises(urllib.error.HTTPError):
             post(body, **headers)
     server.shutdown()
+
+
+def test_extra_requires_both_labels_and_excludes_held_out_images(home):
+    from kit.selftest import make_dummy
+
+    make_dummy()
+    data.download()
+    folder = c.EXTRA / "dummy" / "train"
+    path = folder / data.COCO_JSON
+    assert path.exists()
+    original = c.read_json(path)
+    c.write_json(path, {**original, "annotations": [a for a in original["annotations"] if a["category_id"] == 5]})
+    data.prepare()
+    assert not data.has_extra()
+    c.write_json(path, original)
+    data.prepare()
+    assert data.has_extra()
+    (folder / original["images"][0]["file_name"]).write_bytes(next((c.IMAGES / "4").glob("*.jpg")).read_bytes())
+    with pytest.raises(SystemExit, match="重複"):
+        data.prepare()
+    assert not data.has_extra()
+
+
+def test_label_pending_save_blocks_second_input():
+    import subprocess
+    import shutil
+
+    if not shutil.which("node"):
+        pytest.skip("操作の競合テストには Node.js が必要です")
+    js = label.PAGE.split("<script>")[1].split("</script>")[0].replace("__TYPES__", json.dumps(c.TYPES))
+    subprocess.run(["node", "-e", """
+const assert=require("node:assert/strict");
+const elem={append(){},style:{},dataset:{}};
+const document={getElementById:()=>elem,createElement:()=>({...elem}),querySelectorAll:()=>[]};
+const addEventListener=()=>{}, Image=class {};
+let saved=0, release;
+const fetch=path=>path==='/items'?new Promise(()=>{}):new Promise(resolve=>{saved++;release=resolve});
+""" + js + """
+(async()=>{
+  items=[{key:'a'},{key:'b'},{key:'c'}];
+  const first=mark('hand'); mark('ride'); move(1); jump();
+  assert.equal(saved,1); assert.equal(i,0);
+  release({ok:true}); await first;
+  assert.equal(i,1); assert.equal(items[0].type,'hand');
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""], check=True)

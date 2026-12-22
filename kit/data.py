@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -23,8 +24,6 @@ LOCO_ANN = {
     4: "loco-sub4-v1-val.json",
     5: "loco-sub5-v1-train.json",
 }
-HF_URL = "https://huggingface.co/datasets/keremberke/forklift-object-detection/resolve/main/data/"
-HF_NAME = "keremberke-forklift"
 COCO_JSON = "_annotations.coco.json"
 
 
@@ -83,14 +82,6 @@ def download() -> None:
             archive.unlink()
             raise SystemExit("取得した画像ファイルが壊れていました。download をもう一度実行してください。")
         _extract_loco(archive)
-    print("追加の公開画像（段階4で使用、CC BY 4.0）")
-    for part in ("train", "valid", "test"):
-        archive = c.DOWNLOADS / f"{HF_NAME}-{part}.zip"
-        fetch(f"{HF_URL}{part}.zip", archive)
-        out = c.EXTRA / f"{HF_NAME}-{part}"
-        if not (out / COCO_JSON).exists():
-            with zipfile.ZipFile(archive) as z:
-                z.extractall(out)
 
 
 def _extract_loco(archive: Path) -> None:
@@ -133,7 +124,7 @@ class _Builder:
             if not src.exists():
                 raise SystemExit(f"画像がありません: {src}")
             image_id = len(self.images) + 1
-            name = f"{prefix}_{src.name}"
+            name = f"{prefix}_{image_id}{src.suffix}" if prefix.startswith("extra") else f"{prefix}_{src.name}"
             self.sources.append((src, name))
             self.images.append({"id": image_id, "file_name": name, "width": im["width"], "height": im["height"]})
             for a in by_image.get(im["id"], []):
@@ -190,10 +181,16 @@ def _extra_class(name: str) -> str | None:
     return None
 
 
+def has_extra() -> bool:
+    return (c.DATASET_EXTRA / "sources.json").is_file()
+
+
 def prepare() -> None:
     if not (c.IMAGES / ".done").exists():
         raise SystemExit("先に download を実行してください。")
+    (c.DATASET_EXTRA / "sources.json").unlink(missing_ok=True)
     print("倉庫ごとに分割しています")
+    loco = []
     for split, folder in (
         ("train", c.DATASET / "train"),
         ("val", c.DATASET / "valid"),
@@ -201,26 +198,48 @@ def prepare() -> None:
     ):
         b = _Builder()
         _add_loco(b, split)
+        loco.extend(src for src, _ in b.sources)
         b.write(folder)
         b.summary({"train": "学習用", "val": "調整用", "test": "試験用"}[split] + f"（{c.warehouses(split)}）")
 
-    sources = sorted(p.parent for p in c.EXTRA.glob(f"**/{COCO_JSON}")) if c.EXTRA.exists() else []
+    sources = sorted(p.parent for p in c.EXTRA.glob(f"*/train/{COCO_JSON}"))
     if not sources:
         print("  追加データがないため、段階4は実行できません。")
         return
     b = _Builder()
     _add_loco(b, "train")
+    seen = {hashlib.sha256(p.read_bytes()).digest() for p in loco}
+    used = []
     for i, folder in enumerate(sources):
         coco = c.read_json(folder / COCO_JSON)
         mapping = {k["name"]: t for k in coco["categories"] if (t := _extra_class(k["name"]))}
-        print(f"  追加: {folder.relative_to(c.EXTRA)}  クラス対応 {mapping or 'なし（使いません）'}")
-        if mapping:
-            b.add(coco, mapping, lambda name, f=folder: f / name, f"extra{i}")
+        def locate(name: str) -> Path:
+            path = (folder / name).resolve()
+            if not path.is_relative_to(folder.resolve()) or not path.is_file():
+                raise SystemExit(f"追加画像のパスを確認してください: {name}")
+            return path
+
+        candidate = _Builder()
+        candidate.add(coco, mapping, locate, f"extra{i}")
+        if {a["category_id"] for a in candidate.annotations} != set(range(len(c.CLASSES))):
+            print(f"  除外: {folder.name}（両クラスの正解枠が必要です）")
+            continue
+        for src, _ in candidate.sources:
+            digest = hashlib.sha256(src.read_bytes()).digest()
+            if digest in seen:
+                raise SystemExit(f"追加画像が既存の画像と重複しています: {src}")
+            seen.add(digest)
+        used.append({"source": folder.parent.name, "mapping": mapping, "images": len(candidate.images)})
+        print(f"  追加: {folder.relative_to(c.EXTRA)}  クラス対応 {mapping}")
+        b.add(coco, mapping, locate, f"extra{i}")
+    if not used:
+        return
     b.write(c.DATASET_EXTRA / "train")
     b.summary("学習用＋追加データ")
     v = _Builder()
     _add_loco(v, "val")
     v.write(c.DATASET_EXTRA / "valid")
+    c.write_json(c.DATASET_EXTRA / "sources.json", used)
 
 
 def eval_folder(split: str) -> Path:

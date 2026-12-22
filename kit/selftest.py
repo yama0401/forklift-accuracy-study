@@ -61,8 +61,8 @@ def make_dummy(per_subset: int = 6) -> None:
             coco = build(lambda f, b, s=sub: z.writestr(f"dataset/subset-{s}/cam/{f}", b), sub * 1000, per_subset)
             c.write_json(c.DOWNLOADS / ann, coco)
     for part in ("train", "valid", "test"):
-        with zipfile.ZipFile(c.DOWNLOADS / f"{data.HF_NAME}-{part}.zip", "w") as z:
-            import json
-
-            coco = build(lambda f, b: z.writestr(f, b), 9000, 3)
-            z.writestr(data.COCO_JSON, json.dumps(coco))
+        folder = c.EXTRA / "dummy" / part
+        folder.mkdir(parents=True, exist_ok=True)
+        # 背景だけの単色画像は別の倉庫のダミーと同じ内容になり得る。
+        coco = build(lambda f, b: (folder / f).write_bytes(b), 9000, 2)
+        c.write_json(folder / data.COCO_JSON, coco)

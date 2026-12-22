@@ -46,11 +46,17 @@ function show(){const done=items.filter(x=>x.type).length;$('count').textContent
 $('fill').style.width=100*done/items.length+'%';const x=items[i],q='?key='+encodeURIComponent(x.key);
 $('crop').src='/crop'+q;$('full').src='/full'+q;document.querySelectorAll('#types button').forEach(b=>b.classList.toggle('on',b.dataset.k===x.type));
 if(items[i+1])new Image().src='/crop?key='+encodeURIComponent(items[i+1].key)}
-async function mark(k){const x=items[i];try{const r=await fetch('/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:x.key,type:k})});if(!r.ok)throw 0}
+let saving=false;
+function busy(active){saving=active;document.querySelectorAll('button').forEach(b=>b.disabled=active)}
+async function mark(k){
+if(saving||!items.length||$('crop').complete===false||$('full').complete===false)return;
+const x=items[i];busy(true);
+try{const r=await fetch('/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:x.key,type:k})});if(!r.ok)throw 0}
 catch{$('msg').textContent='保存できませんでした。黒い画面（ターミナル）が閉じていないか確認してください。';return}
+finally{busy(false)}
 $('msg').textContent='';x.type=k;if(items.every(y=>y.type))$('msg').textContent='すべて分類しました。画面を閉じて、ターミナルで Ctrl+C を押してください。';move(1)}
-function move(d){i=Math.max(0,Math.min(items.length-1,i+d));show()}
-function jump(){const n=items.length;for(let s=1;s<=n;s++){const j=(i+s)%n;if(!items[j].type){i=j;return show()}}}
+function move(d){if(saving||!items.length)return;i=Math.max(0,Math.min(items.length-1,i+d));show()}
+function jump(){if(saving)return;const n=items.length;for(let s=1;s<=n;s++){const j=(i+s)%n;if(!items[j].type){i=j;return show()}}}
 $('prev').onclick=()=>move(-1);$('next').onclick=()=>move(1);$('jump').onclick=jump;
 addEventListener('keydown',e=>{if(e.repeat||!items.length)return;if(keys[e.key-1])mark(keys[e.key-1]);else if(e.key==='ArrowLeft')move(-1);else if(e.key==='ArrowRight')move(1);else if(e.key.toLowerCase()==='n')jump()});
 fetch('/items').then(r=>r.json()).then(d=>{items=d;if(!d.length){$('work').hidden=true;$('msg').textContent='対象の枠がありません。';return}i=Math.max(0,d.findIndex(x=>!x.type));show()});
