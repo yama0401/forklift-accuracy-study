@@ -56,6 +56,40 @@ def test_reuse_requires_same_settings_and_weights(prepared, monkeypatch):
         train.train("s1", "nano", 10, 2, 0)
 
 
+def test_resume_and_standard_stages_cannot_bypass_settings(prepared, monkeypatch):
+    from kit import experiment
+
+    experiment.open_run("trial", "small")
+    monkeypatch.setattr(train, "vram_gb", lambda: 8)
+    monkeypatch.setattr(train, "build_model", lambda *a, **kw: pytest.fail("不一致のまま学習を開始"))
+    for stage, options in (("s4", {"extra": False}), ("s1", {"base": "s3"})):
+        with pytest.raises(SystemExit):
+            train.train(stage, "small", 5, 2, 0, **options)
+    out = c.RUNS / "s2"
+    out.mkdir(parents=True)
+    (out / "last.ckpt").write_bytes(b"incomplete")
+    with pytest.raises(SystemExit, match="設定"):
+        train.train("s2", "small", 5, 2, 0, resume=True)
+
+
+def test_raw_frame_includes_only_supported_classes_and_preserves_scores():
+    from types import SimpleNamespace
+    from kit import inference
+
+    class Detector:
+        def __init__(self, names, floor):
+            self.names, self.floor = names, floor
+
+        def predict(self, image, threshold, include_source_image):
+            assert threshold == self.floor and not include_source_image
+            return SimpleNamespace(data={"class_name": self.names}, confidence=[0.654321987] * 2,
+                                   xyxy=[[0, 0, 2.12345, 3]] * 2)
+
+    models = Detector(["car", "person"], 0.5), Detector(["hand_truck", "other"], 0.01)
+    rows = inference.raw_frame(models, None)
+    assert rows == [(n, 0.654321987, [0, 0, 2.12345, 3]) for n in ("car", "hand_truck")]
+
+
 def test_output_names_are_single_identifiers(prepared):
     from kit import experiment
 

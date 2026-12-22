@@ -58,6 +58,12 @@ def train(
     experiment.check_name(stage)
     if stage == "s0":
         raise SystemExit("段階0は追加学習をしません。eval --stage s0 を実行してください。")
+    if stage in c.STAGES and (base or (extra is not None and extra != c.STAGES[stage].extra)):
+        raise SystemExit("標準段階の構成を変える場合は独自の段階名と --base を指定してください。")
+    if model != experiment.settings()["model"]:
+        raise SystemExit("実験とモデルが異なります。")
+    if resume and force:
+        raise SystemExit("--resume と --force は併用できません。")
     preset = c.STAGES.get(base or stage)
     if preset is None:
         raise SystemExit("独自の名前を使う場合は、--base s1 のように元にする段階を指定してください。")
@@ -93,6 +99,8 @@ def train(
 
     last = out / "last.ckpt"
     saved = out / "stage.json"
+    if (resume or (out / "finished").exists()) and not saved.is_file():
+        raise SystemExit("学習設定を確認できません。新しい実験名で学習してください。")
     if saved.exists() and c.read_json(saved) != info:
         raise SystemExit("学習条件が異なります。別の段階名または --experiment を指定してください。")
     if (out / "finished").exists() and not force:
@@ -100,8 +108,6 @@ def train(
         print(f"{stage} は同じ条件で学習済みです。")
         return
     experiment.require_mutable()
-    if resume and force:
-        raise SystemExit("--resume と --force は併用できません。")
     if resume and not last.exists():
         raise SystemExit(f"再開用のファイルがありません: {last}")
     if last.exists() and not (resume or force):
