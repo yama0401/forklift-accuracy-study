@@ -64,21 +64,25 @@ def selftest(allow_cpu: bool, model: str) -> None:
         cmd = [sys.executable, str(Path(__file__).resolve()), "selftest", "--model", model]
         raise SystemExit(subprocess.call(cmd + (["--allow-cpu"] if allow_cpu else []), env=env))
 
-    from kit import data, evaluate, experiment, report, train
+    from kit import data, evaluate, experiment, label, report, train
     from kit.selftest import make_dummy
 
     make_dummy()
     data.download()
     data.prepare()
     experiment.open_run("dummy", model)
+    label._save({row["key"]: "hand" for row in label._items(["val", "test"])})
     evaluate.predict_split("s0", "val", model)
     for stage, size in (("s1", 384), ("s4", 384)):
         train.train(stage, model, 1, 2, 0, resolution=size, allow_cpu=allow_cpu)
         evaluate.predict_split(stage, "val", model)
-    best = evaluate.best_stage(0.8)
-    for stage in ("s0", best):
-        evaluate.predict_split(stage, "test", model)
-    report.report(0.8)
+    selected = evaluate.freeze()
+    if selected:
+        for stage in ("s0", selected["stage"]):
+            evaluate.predict_split(stage, "test", model)
+    else:
+        print("ダミーで選定条件を満たさなかったため最終試験は省略します。")
+    report.report()
     print("\n動作確認に成功しました。ダミー画像なので、表示された検知率に意味はありません。")
 
 
@@ -112,7 +116,7 @@ def main() -> None:
     add("download", "公開データを取得する")
     add("prepare", "倉庫ごとに学習・調整・試験へ分ける")
     s = add("label", "手押し系の機種を分ける画面を開く")
-    s.add_argument("--split", choices=["test", "val", "both"], default="test")
+    s.add_argument("--split", choices=["test", "val", "both"], default="both")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--no-browser", action="store_true")
     s = add("train", "1つの段階を学習する", "model", "train", "precision")
@@ -120,7 +124,7 @@ def main() -> None:
     s.add_argument("--base", choices=["s1", "s2", "s3", "s4"], help="独自の名前を使うときの元の段階")
     s.add_argument("--resolution", type=int, help="入力画像の大きさ（32の倍数）")
     s.add_argument("--aug", choices=["default", "strong"], help="画像に加える変化")
-    s.add_argument("--extra", action=argparse.BooleanOptionalAction, help="追加の公開画像を使うか")
+    s.add_argument("--extra", action=argparse.BooleanOptionalAction, help="両クラスの注釈付き追加画像を使うか")
     s.add_argument("--resume", action="store_true", help="中断した学習を再開する")
     s.add_argument("--force", action="store_true", help="学習済みでもやり直す")
     s = add("eval", "調整用の倉庫で評価する", "model", "precision")
@@ -151,19 +155,31 @@ def main() -> None:
         if getattr(a, "stage", None) is not None:
             experiment.check_name(a.stage)
         config = experiment.open_run(a.experiment, getattr(a, "model", None), a.min_precision, a.min_forklift_recall)
-        a.model, a.min_precision = config["model"], config["min_precision"]
+        a.model = config["model"]
 
     def run_eval(stage: str, force: bool = False) -> None:
         evaluate.predict_split(stage, "val", a.model, force)
-        evaluate.print_result(evaluate.result(stage, "val", a.min_precision))
+        evaluate.print_result(evaluate.result(stage, "val"))
 
     def run_final(stage: str | None) -> None:
-        stage = stage or evaluate.best_stage(a.min_precision)
+        if any(evaluate.label_progress(s)["missing"] for s in ("val", "test")):
+            message = (f"機種分けが未完了です。python run.py label --split both を終えてから "
+                       f"python run.py final --experiment {a.experiment} を実行してください。")
+            if a.command == "all":
+                print(message)
+                return
+            raise SystemExit(message)
+        evaluate.predict_split("s0", "val", a.model)
+        selected = evaluate.freeze(stage)
+        if not selected:
+            report.report()
+            raise SystemExit("選定条件を満たす評価済み段階がないため、最終試験は行いません。")
+        stage = selected["stage"]
         print(f"\n最終試験に使う段階: {stage}")
-        for s in dict.fromkeys(("s0", stage)):
-            evaluate.predict_split(s, "val", a.model)
+        for s in ("s0", stage):
             evaluate.predict_split(s, "test", a.model)
-            evaluate.print_result(evaluate.result(s, "test", a.min_precision))
+            evaluate.print_result(evaluate.result(s, "test"))
+        report.report()
 
     if a.command == "download":
         data.download()
@@ -179,21 +195,22 @@ def main() -> None:
         run_eval(a.stage, a.force)
     elif a.command == "final":
         run_final(a.stage)
-        report.report(a.min_precision)
     elif a.command == "report":
-        report.report(a.min_precision)
+        report.report()
     elif a.command == "predict":
-        predict.predict(a.source, a.stage, a.model, a.min_precision)
+        predict.predict(a.source, a.stage)
     elif a.command == "all":
         run_eval("s0")
-        report.report(a.min_precision)
-        for stage in (["s1", "s2", "s3", "s4"] if data.has_extra() else ["s1", "s2", "s3"]):
+        report.report()
+        stages = ["s1", "s2", "s3"]
+        if data.has_extra():
+            stages.append("s4")
+        for stage in stages:
             resume = (train.c.RUNS / stage / "last.ckpt").exists() and not (train.c.RUNS / stage / "finished").exists()
             train.train(stage, a.model, a.epochs, a.batch, a.workers, resume=resume)
             run_eval(stage)
-            report.report(a.min_precision)
+            report.report()
         run_final(None)
-        report.report(a.min_precision)
 
 
 if __name__ == "__main__":

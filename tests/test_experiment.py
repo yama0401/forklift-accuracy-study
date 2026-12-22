@@ -64,3 +64,123 @@ def test_output_names_are_single_identifiers(prepared):
             experiment.open_run(bad)
         with pytest.raises(SystemExit):
             train.train(bad, "nano", 1, 2, 0, base="s1")
+
+
+@pytest.fixture
+def simulated(prepared, monkeypatch):
+    from kit import evaluate, experiment, inference
+
+    experiment.open_run("demo", "nano")
+    monkeypatch.setattr(evaluate, "_device", lambda: "dummy")
+    monkeypatch.setattr(inference, "detectors", lambda stage, model: stage)
+    for stage in ("s1", "custom"):
+        info = dict(c.STAGES["s1"].__dict__, model="nano", epochs=5, seed=42, batch=2, workers=0)
+        c.write_json(c.RUNS / stage / "stage.json", info)
+        c.checkpoint(stage).write_bytes(stage.encode())
+        (c.RUNS / stage / "finished").write_text(experiment.digest(c.checkpoint(stage)))
+
+    def simulate(stage, split):
+        coco = data.load_eval(split)
+        rows = {im["id"]: [] for im in coco["images"]}
+        for a in coco["annotations"]:
+            x, y, w, h = a["bbox"]
+            box = [x, y, x + w, y + h]
+            rows[a["image_id"]].append(("truck", 0.92, box))
+            if stage != "s0":
+                conf = 0.61234567 if split == "val" else 0.61
+                rows[a["image_id"]].append((c.CLASSES[a["category_id"]], conf, box))
+        stream = iter(rows.values())
+        monkeypatch.setattr(inference, "raw_frame", lambda models, image: next(stream))
+        evaluate.predict_split(stage, split, "nano")
+
+    for stage in ("s0", "custom", "s1"):
+        simulate(stage, "val")
+    return simulate
+
+
+def test_cache_and_partial_labels(simulated):
+    from kit import evaluate, label, report
+
+    baseline = evaluate.result("s0", "val")
+    assert baseline["presence"]["hand_truck"]["recall"] == 1
+    assert not baseline["classes"]
+    label._save({label._items(["val"])[0]["key"]: "hand"})
+    report.report()
+    assert "暫定" in (c.REPORT / "report.html").read_text(encoding="utf-8")
+    assert evaluate.freeze() is None
+    with pytest.raises(SystemExit):
+        simulated("s1", "test")
+    path = c.RESULTS / "val/s1.json"
+    pred = c.read_json(path)
+    pred["signature"]["weights"] = "other"
+    c.write_json(path, pred)
+    with pytest.raises(SystemExit, match="条件"):
+        simulated("s1", "val")
+
+
+def test_final_and_prediction_share_locked_thresholds(simulated, monkeypatch):
+    import csv
+    from kit import evaluate, inference, label, predict, report
+
+    types = {x["key"]: "hand" for x in label._items(["val", "test"])}
+    label._save(types)
+    assert evaluate.best_stage([evaluate.result("custom", "val")]) is None
+    selected = evaluate.freeze()
+    assert selected["stage"] == "s1"
+    assert selected["thresholds"]["hand_truck"] == 0.61234567
+    with pytest.raises(SystemExit):
+        evaluate.freeze("custom")
+    with pytest.raises(SystemExit):
+        evaluate.predict_split("s1", "val", "nano", force=True)
+    for stage in ("s0", "s1"):
+        simulated(stage, "test")
+    final = evaluate.result("s1", "test")
+    assert final["target"]["recall"] == 0
+    assert final["presence"]["target"]["recall"] == 1
+    report.report()
+    html = (c.REPORT / "report.html").read_text(encoding="utf-8")
+    for text in ("対象2機種", "存在検知", "クラス一致", "nano", "512", "dummy", "0.61234567"):
+        assert text in html
+    with (c.REPORT / "results.csv").open(encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    baseline = next(r for r in rows if r["段階"] == "s0" and r["区分"] == "対象2機種")
+    assert baseline["クラス一致再現率"] == ""
+    assert float(baseline["存在検知率"]) == 1
+    monkeypatch.setattr(inference, "raw_frame", lambda models, image: [])
+    used = []
+    monkeypatch.setattr(inference, "filter_frame", lambda raw, thresholds: used.append(thresholds) or [])
+    predict.predict(next(data.eval_folder("test").glob("*.jpg")), None)
+    assert used == [selected["thresholds"]]
+    label._save({**types, next(iter(types)): "ride"})
+    with pytest.raises(SystemExit, match="機種"):
+        report.report()
+
+
+def test_cli_all_without_extra_then_final(prepared, monkeypatch):
+    import sys
+    import run
+    from kit import evaluate, experiment, inference, label
+
+    c.EXTRA.rename(prepared / "unused")
+    monkeypatch.setattr(run, "check", lambda: True)
+    monkeypatch.setattr(train, "vram_gb", lambda: 8)
+    monkeypatch.setattr(evaluate, "_device", lambda: "dummy")
+    monkeypatch.setattr(inference, "detectors", lambda stage, model: stage)
+    monkeypatch.setattr(inference, "raw_frame", lambda models, image: [])
+
+    class Fake:
+        def train(self, **kwargs):
+            (Path(kwargs["output_dir"]) / "checkpoint_best_total.pth").write_bytes(b"fake")
+
+    monkeypatch.setattr(train, "build_model", lambda *a, **kw: Fake())
+    monkeypatch.setattr(sys, "argv", ["run.py", "all", "--experiment", "trial", "--model", "nano"])
+    run.main()
+    assert evaluate.evaluated("val") == ["s0", "s1", "s2", "s3"]
+    assert evaluate.evaluated("test") == []
+    assert experiment.settings()["model"] == "nano"
+    label._save({x["key"]: "hand" for x in label._items(["val", "test"])})
+    monkeypatch.setattr(sys, "argv", ["run.py", "final", "--experiment", "trial"])
+    with pytest.raises(SystemExit, match="選定条件"):
+        run.main()
+    assert evaluate.selection() is None
+    assert evaluate.evaluated("test") == []
