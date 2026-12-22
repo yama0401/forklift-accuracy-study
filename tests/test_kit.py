@@ -8,7 +8,7 @@ import pytest
 
 from kit import common as c
 from kit import data, label, metrics
-from kit.predict import combine
+from kit.inference import combine
 
 
 @pytest.fixture

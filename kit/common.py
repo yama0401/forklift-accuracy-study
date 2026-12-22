@@ -27,7 +27,6 @@ CLASSES = ["forklift", "hand_truck"]
 CLASS_JA = {"forklift": "フォークリフト", "hand_truck": "手押し系"}
 LOCO_TO_CLASS = {"forklift": "forklift", "pallet_truck": "hand_truck"}
 
-BASELINE_MAP = {"car": "forklift", "truck": "forklift", "bus": "forklift"}
 VEHICLES = ("car", "truck", "bus", "motorcycle")
 VEHICLE_THRESHOLD = 0.5
 TARGET_TYPES = ("hand", "electric")
@@ -71,7 +70,7 @@ STAGES = {
         Stage("s1", "フォークリフトと手押し系を追加学習"),
         Stage("s2", "入力画像を大きくする", resolution=704),
         Stage("s3", "明るさ・向き・隠れ方の変化を加える", resolution=704, strong_aug=True),
-        Stage("s4", "他の公開画像を追加", resolution=704, strong_aug=True, extra=True),
+        Stage("s4", "両クラスの注釈付き画像を追加", resolution=704, strong_aug=True, extra=True),
     )
 }
 

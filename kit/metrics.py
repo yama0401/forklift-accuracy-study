@@ -74,7 +74,7 @@ def load_types() -> dict[str, str]:
     if not c.LABELS.exists():
         return {}
     with c.LABELS.open(encoding="utf-8-sig", newline="") as f:
-        return {row["key"]: row["type"] for row in csv.DictReader(f)}
+        return {row["key"]: row["type"] for row in csv.DictReader(f) if row["type"] in c.TYPES}
 
 
 def _size_bin(ratio: float) -> str:
@@ -91,8 +91,8 @@ def collect(coco: dict, pred: dict[str, Any]) -> dict[str, dict[str, Any]]:
     for ci, name in enumerate(c.CLASSES):
         dets, gt_rows = [], []
         for im in coco["images"]:
-            rows = [r for r in pred["images"].get(im["file_name"], []) if r[0] == ci]
-            boxes = np.array([r[2:6] for r in rows], float).reshape(-1, 4)
+            rows = [r for r in pred["images"][im["file_name"]] if r[0] == name]
+            boxes = np.array([r[2] for r in rows], float).reshape(-1, 4)
             conf = np.array([r[1] for r in rows], float)
             anns = gts.get((im["id"], ci), [])
             g = np.array([a["bbox"] for a in anns], float).reshape(-1, 4)
@@ -116,6 +116,43 @@ def collect(coco: dict, pred: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 )
         dets.sort(key=lambda d: -d["conf"])
         out[name] = {"dets": dets, "gts": gt_rows, "images": len(coco["images"])}
+    return out
+
+
+def coverage(rows: list[dict]) -> dict:
+    missing = sum(g["type"] not in c.TYPES for g in rows)
+    return {"labeled": len(rows) - missing, "missing": missing, "total": len(rows)}
+
+
+def _counts(rows: list[dict], threshold: float) -> dict:
+    found = sum(g["conf"] >= threshold for g in rows)
+    return {"found": found, "total": len(rows), "recall": found / len(rows) if rows else None}
+
+
+def target(rows: list[dict], threshold: float) -> dict:
+    return _counts([g for g in rows if g["type"] in c.TARGET_TYPES], threshold)
+
+
+def presence(groups: dict, frames: dict) -> dict:
+    """クラスを無視し、全正解を一緒に照合する。クラス一致用の信頼度は変更しない。"""
+    by_image, by_class = {}, {}
+    for name, group in groups.items():
+        rows = by_class[name] = [g.copy() for g in group["gts"]]
+        for row in rows:
+            by_image.setdefault(row["file"], []).append(row)
+    for file, rows in by_image.items():
+        dets = frames[file]
+        _, scores = match(
+            np.array([g["box"] for g in rows]),
+            np.array([d[2] for d in dets]).reshape(-1, 4),
+            np.array([d[1] for d in dets], float),
+        )
+        for row, score in zip(rows, scores):
+            row["conf"] = float(score)
+    out = {name: _counts(rows, 0) for name, rows in by_class.items()}
+    out["target"] = target(by_class["hand_truck"], 0)
+    out["by_type"] = _recall_by(by_class["hand_truck"], "type", 0)
+    out["by_size"] = {name: _recall_by(rows, "size", 0) for name, rows in by_class.items()}
     return out
 
 
@@ -167,6 +204,6 @@ def summarize(groups: dict[str, dict[str, Any]], thr: dict[str, tuple[float, boo
             "tuned": tuned,
             "precision_reached": reached,
             "by_size": _recall_by(g["gts"], "size", t),
-            "by_type": _recall_by([x for x in g["gts"] if x["type"]], "type", t),
+            "by_type": _recall_by(g["gts"], "type", t) if name == "hand_truck" else {},
         }
     return out

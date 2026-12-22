@@ -11,43 +11,41 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from . import common as c
-from . import evaluate, metrics
-from .train import load
+from . import evaluate, experiment, inference
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 VIDEO_EXT = {".mp4", ".avi", ".mov", ".mkv"}
 COLOR = {"forklift": "#f59e0b", "hand_truck": "#e5484d"}
 
 
-def combine(vehicles: list[tuple], targets: list[tuple], limit: float = 0.5) -> list[tuple]:
-    """フォークリフトなどと重なる車両の枠は、truckとの取り違えとみなして除く。"""
-    if not targets:
-        return vehicles
-    boxes = np.array([t[2] for t in targets])
-    return targets + [v for v in vehicles if metrics.iou(np.array([v[2]]), boxes).max() < limit]
-
-
-def predict(source: Path, stage: str | None, model: str, min_precision: float) -> None:
+def predict(source: Path, stage: str | None) -> None:
     if not source.exists():
         raise SystemExit(f"見つかりません: {source}")
     files = sorted(source.iterdir()) if source.is_dir() else [source]
     files = [f for f in files if f.suffix.lower() in IMAGE_EXT | VIDEO_EXT]
     if not files:
         raise SystemExit("対応する画像・動画がありません。")
-    stage = stage or evaluate.best_stage(min_precision)
-    result = evaluate.result(stage, "val", min_precision)
-    thr = {n: m["tuned"]["threshold"] for n, m in result["classes"].items()}
-    trained, coco = load(stage), load("s0", model)
-    print(f"段階 {stage} のモデルを使います。信頼度: " + "、".join(f"{c.CLASS_JA[n]} {t:.2f}" for n, t in thr.items()))
+    selected = evaluate.selection()
+    if selected:
+        if stage and stage != selected["stage"]:
+            raise SystemExit("最終試験の段階と異なります。")
+        stage, thr = selected["stage"], selected["thresholds"]
+        evaluate.read_predictions(stage, "val")  # 現在の重みと検知条件を照合
+    elif stage:
+        thr = evaluate.result(stage, "val")["thresholds"]
+        print("最終試験前の参考出力です。")
+    else:
+        raise SystemExit("先に final を実行してください。試しに使う場合は --stage を指定してください。")
+    models = inference.detectors(stage, experiment.settings()["model"])
+    print(f"段階 {stage} のモデルを使います。信頼度: " + "、".join(f"{c.CLASS_JA[n]} {t}" for n, t in thr.items()))
 
     def run(image: Image.Image) -> Image.Image:
-        targets = [d for d in evaluate.detect(trained, image, min(thr.values())) if d[1] >= thr[d[0]]]
-        vehicles = [d for d in evaluate.detect(coco, image, 0.5) if d[0] in c.VEHICLES]
+        detections = inference.filter_frame(inference.raw_frame(models, image), thr)
         draw = ImageDraw.Draw(image)
         width = max(2, round(max(image.size) / 400))
         size = max(14, round(max(image.size) / 70))
         font = ImageFont.load_default(size)
-        for name, conf, box in combine(vehicles, targets):
+        for name, conf, box in detections:
             color = COLOR.get(name, "#1f6feb")
             draw.rectangle(box, outline=color, width=width)
             draw.text((box[0] + width, max(0, box[1] - size - 4)), f"{name} {conf:.2f}", fill=color, font=font)
