@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+/data/
+/runs/
+/results/
+/report/
+/work/
+/labels/
+.pytest_cache/
+.ruff_cache/
