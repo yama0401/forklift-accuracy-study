@@ -64,12 +64,13 @@ def selftest(allow_cpu: bool, model: str) -> None:
         cmd = [sys.executable, str(Path(__file__).resolve()), "selftest", "--model", model]
         raise SystemExit(subprocess.call(cmd + (["--allow-cpu"] if allow_cpu else []), env=env))
 
-    from kit import data, evaluate, report, train
+    from kit import data, evaluate, experiment, report, train
     from kit.selftest import make_dummy
 
     make_dummy()
     data.download()
     data.prepare()
+    experiment.open_run("dummy", model)
     evaluate.predict_split("s0", "val", model)
     for stage, size in (("s1", 384), ("s4", 384)):
         train.train(stage, model, 1, 2, 0, resolution=size, allow_cpu=allow_cpu)
@@ -91,14 +92,17 @@ def main() -> None:
 
     def add(name: str, text: str, *groups: str) -> argparse.ArgumentParser:
         s = sub.add_parser(name, help=text, description=text)
+        if groups:
+            s.add_argument("--experiment", default="default", help="実験名（別条件の実験は名前を変える）")
         if "model" in groups:
-            s.add_argument("--model", choices=["nano", "small", "medium"], default="small", help="モデルの大きさ")
+            s.add_argument("--model", choices=["nano", "small", "medium"], help="モデルの大きさ（初回はsmall）")
         if "train" in groups:
             s.add_argument("--epochs", type=int, default=40, help="学習の繰り返し回数の上限")
             s.add_argument("--batch", type=int, help="一度に処理する枚数（省略時は自動）")
             s.add_argument("--workers", type=int, default=2, help="画像を読む並列数")
         if "precision" in groups:
-            s.add_argument("--min-precision", type=float, default=0.8, help="信頼度を決めるときの適合率の下限")
+            s.add_argument("--min-precision", type=float, help="両クラスの適合率下限（初回は0.8）")
+            s.add_argument("--min-forklift-recall", type=float, help="フォークリフト再現率下限（初回は0.5）")
         return s
 
     add("check", "GPUとライブラリを確認する")
@@ -111,7 +115,7 @@ def main() -> None:
     s.add_argument("--split", choices=["test", "val", "both"], default="test")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--no-browser", action="store_true")
-    s = add("train", "1つの段階を学習する", "model", "train")
+    s = add("train", "1つの段階を学習する", "model", "train", "precision")
     s.add_argument("--stage", required=True, help="s1〜s4、または独自の名前")
     s.add_argument("--base", choices=["s1", "s2", "s3", "s4"], help="独自の名前を使うときの元の段階")
     s.add_argument("--resolution", type=int, help="入力画像の大きさ（32の倍数）")
@@ -136,7 +140,18 @@ def main() -> None:
     if a.command == "selftest":
         return selftest(a.allow_cpu, a.model)
 
-    from kit import data, evaluate, label, predict, report, train
+    from kit import data, evaluate, experiment, label, predict, report, train
+
+    if a.command == "all":
+        if not check():
+            raise SystemExit(1)
+        data.download()
+        data.prepare()
+    if hasattr(a, "experiment"):
+        if getattr(a, "stage", None) is not None:
+            experiment.check_name(a.stage)
+        config = experiment.open_run(a.experiment, getattr(a, "model", None), a.min_precision, a.min_forklift_recall)
+        a.model, a.min_precision = config["model"], config["min_precision"]
 
     def run_eval(stage: str, force: bool = False) -> None:
         evaluate.predict_split(stage, "val", a.model, force)
@@ -170,14 +185,9 @@ def main() -> None:
     elif a.command == "predict":
         predict.predict(a.source, a.stage, a.model, a.min_precision)
     elif a.command == "all":
-        if not check():
-            raise SystemExit(1)
-        data.download()
-        if not (data.eval_folder("test") / data.COCO_JSON).exists():
-            data.prepare()
         run_eval("s0")
         report.report(a.min_precision)
-        for stage in ("s1", "s2", "s3", "s4"):
+        for stage in (["s1", "s2", "s3", "s4"] if data.has_extra() else ["s1", "s2", "s3"]):
             resume = (train.c.RUNS / stage / "last.ckpt").exists() and not (train.c.RUNS / stage / "finished").exists()
             train.train(stage, a.model, a.epochs, a.batch, a.workers, resume=resume)
             run_eval(stage)

@@ -18,18 +18,19 @@ DATASET = DATA / "dataset"
 DATASET_EXTRA = DATA / "dataset_extra"
 EVAL = DATA / "eval"
 LABELS = HOME / "labels" / "hand_truck_types.csv"
-RUNS = HOME / "runs"
-RESULTS = HOME / "results"
-REPORT = HOME / "report"
+EXPERIMENT = HOME / "experiments" / "default"
+RUNS = EXPERIMENT / "runs"
+RESULTS = EXPERIMENT / "results"
+REPORT = EXPERIMENT / "report"
 
 CLASSES = ["forklift", "hand_truck"]
 CLASS_JA = {"forklift": "フォークリフト", "hand_truck": "手押し系"}
 LOCO_TO_CLASS = {"forklift": "forklift", "pallet_truck": "hand_truck"}
 
-# 段階0は追加学習前のCOCOモデル。フォークリフトのクラスがないため、
-# 車両として検知できていれば「検知できた」と数える。手押し系に当たるクラスはない。
 BASELINE_MAP = {"car": "forklift", "truck": "forklift", "bus": "forklift"}
 VEHICLES = ("car", "truck", "bus", "motorcycle")
+VEHICLE_THRESHOLD = 0.5
+TARGET_TYPES = ("hand", "electric")
 
 # LOCOは5つの倉庫(subset)で撮影されている。倉庫単位で分け、
 # 同じ場所の似た画像が学習と試験の両方に入ることを防ぐ。

@@ -4,6 +4,7 @@ __pycache__/
 /runs/
 /results/
 /report/
+/experiments/
 /work/
 /labels/
 .pytest_cache/

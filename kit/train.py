@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import shutil
+from importlib.metadata import version
 from pathlib import Path
 
 from . import common as c
+from . import data, experiment
 
 MODELS = {"nano": "RFDETRNano", "small": "RFDETRSmall", "medium": "RFDETRMedium"}
 
@@ -54,15 +55,17 @@ def train(
     force: bool = False,
     allow_cpu: bool = False,
 ) -> None:
+    experiment.check_name(stage)
     if stage == "s0":
         raise SystemExit("段階0は追加学習をしません。eval --stage s0 を実行してください。")
     preset = c.STAGES.get(base or stage)
     if preset is None:
         raise SystemExit("独自の名前を使う場合は、--base s1 のように元にする段階を指定してください。")
     out = c.RUNS / stage
-    if (out / "finished").exists() and not force:
-        print(f"{stage} は学習済みです。やり直す場合は --force を付けてください。")
-        return
+    if epochs < 1 or (batch is not None and batch < 1) or workers < 0:
+        raise SystemExit("epochs・batch は1以上、workers は0以上です。")
+    if resolution is not None and (resolution <= 0 or resolution % 32):
+        raise SystemExit("解像度は32の正の倍数で指定してください。")
     gpu = vram_gb()
     if not gpu and not allow_cpu:
         raise SystemExit("GPUが使えません。python run.py check で確認してください。")
@@ -75,26 +78,47 @@ def train(
         "extra": preset.extra if extra is None else extra,
         "model": model,
         "epochs": epochs,
+        "batch": batch or ("auto" if gpu else 2),
+        "workers": workers,
+        "seed": 42,
+        "gradient_checkpointing": 0 < gpu < 10,
+        "rfdetr": version("rfdetr"),
+        "torch": version("torch"),
     }
+    if info["extra"] and not data.has_extra():
+        raise SystemExit("段階4には両クラスの正解がある追加画像が必要です。prepare を実行してください。")
     dataset = c.DATASET_EXTRA if info["extra"] else c.DATASET
     if not (dataset / "train" / "_annotations.coco.json").exists():
         raise SystemExit("学習データがありません。download と prepare を先に実行してください。")
 
     last = out / "last.ckpt"
+    saved = out / "stage.json"
+    if saved.exists() and c.read_json(saved) != info:
+        raise SystemExit("学習条件が異なります。別の段階名または --experiment を指定してください。")
+    if (out / "finished").exists() and not force:
+        experiment.weights(stage)
+        print(f"{stage} は同じ条件で学習済みです。")
+        return
+    experiment.require_mutable()
+    if resume and force:
+        raise SystemExit("--resume と --force は併用できません。")
     if resume and not last.exists():
         raise SystemExit(f"再開用のファイルがありません: {last}")
+    if last.exists() and not (resume or force):
+        raise SystemExit("中断した学習があります。--resume または --force を指定してください。")
     if not resume:
-        shutil.rmtree(out, ignore_errors=True)
-    elif (saved := out / "stage.json").exists():
-        info = c.read_json(saved)
-        dataset = c.DATASET_EXTRA if info["extra"] else c.DATASET
-    c.write_json(out / "stage.json", info)
+        if out.exists():
+            from uuid import uuid4
+
+            out.rename(out.with_name(f"{stage}.backup-{uuid4().hex}"))
+        for split in ("val", "test"):
+            (c.RESULTS / split / f"{stage}.json").unlink(missing_ok=True)
+    c.write_json(saved, info)
 
     print(f"\n=== {stage}: {info['title']} ===")
     print(f"モデル {info['model']} / 入力 {info['resolution']} / 変化を加える {info['strong_aug']} / 追加画像 {info['extra']}")
-    save_memory = 0 < gpu < 10
-    detector = build_model(info["model"], resolution=info["resolution"], gradient_checkpointing=save_memory)
-    size = batch or ("auto" if gpu else 2)
+    detector = build_model(model, resolution=info["resolution"], gradient_checkpointing=info["gradient_checkpointing"])
+    size = info["batch"]
     detector.train(
         dataset_dir=str(dataset),
         output_dir=str(out),
@@ -110,12 +134,12 @@ def train(
         progress_bar="tqdm",
         tensorboard=False,
         log_per_class_metrics=True,
-        seed=42,
+        seed=info["seed"],
         **({"resume": str(last)} if resume else {}),
     )
     if not c.checkpoint(stage).exists():
         raise SystemExit(f"学習結果のファイルが見つかりません: {c.checkpoint(stage)}")
-    (out / "finished").touch()
+    (out / "finished").write_text(experiment.digest(c.checkpoint(stage)))
     print(f"学習が終わりました: {c.checkpoint(stage)}")
 
 
